@@ -1,0 +1,16 @@
+name: zizmor
+
+on:
+  pull_request:
+    paths:
+      - ".github/**"
+      - "**/action.yml"
+      - "**/action.yaml"
+
+permissions: {}
+
+jobs:
+  zizmor:
+    permissions:
+      contents: read
+    uses: share-local-media/.github/.github/workflows/zizmor.yml@main

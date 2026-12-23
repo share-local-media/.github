@@ -1,0 +1,5 @@
+{
+  "name": "zizmor",
+  "description": "Advisory security check for GitHub Actions workflows. Never blocks merging.",
+  "iconName": "octicon shield-check"
+}
