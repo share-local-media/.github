@@ -1,0 +1,102 @@
+# Advisory zizmor check for GitHub Actions workflows, shared by every repo in the org.
+#
+# Advisory means the check stays green whatever zizmor finds, and even if zizmor itself breaks:
+# our merge queue refuses a PR with any failed check, required or not.
+#
+# Repos opt in with the short caller in workflow-templates/zizmor.yml.
+name: zizmor
+
+on:
+  workflow_call:
+  # Checks this repo's own workflows, and tests changes to this file.
+  pull_request:
+    paths:
+      - ".github/**"
+      - "**/action.yml"
+      - "**/action.yaml"
+
+permissions: {}
+
+jobs:
+  zizmor:
+    name: advisory
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The PR's merge commit plus its parents, enough to list the files the PR changes.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Run zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # To upgrade, change both. The hash is the manylinux x86_64 wheel's, from
+          # https://pypi.org/project/zizmor/#files
+          ZIZMOR_VERSION: 1.33.1
+          ZIZMOR_SHA256: 49eb92a95347e7da58c3123e4d5b297dbb6fe8ecc328e9db68df14c08e25e151
+        shell: bash
+        run: |
+          set +e -u -o pipefail
+
+          give_up() {
+            echo "::warning title=zizmor did not run::$1 This check is advisory, so it still passes."
+            exit 0
+          }
+
+          echo "zizmor==$ZIZMOR_VERSION --hash=sha256:$ZIZMOR_SHA256" > "$RUNNER_TEMP/requirements.txt"
+          python3 -m pip install --quiet --disable-pip-version-check --no-deps --only-binary=:all: \
+            --require-hashes --target "$RUNNER_TEMP/zizmor" -r "$RUNNER_TEMP/requirements.txt" ||
+            give_up "Could not install zizmor $ZIZMOR_VERSION."
+          zizmor="$RUNNER_TEMP/zizmor/bin/zizmor"
+
+          # A repo's own zizmor config wins. Otherwise use the org default: our own actions may be
+          # referenced by branch, everyone else's must be pinned to a commit SHA.
+          if [ -z "$(compgen -G ".github/zizmor.y*ml"; compgen -G "zizmor.y*ml")" ]; then
+            export ZIZMOR_CONFIG="$RUNNER_TEMP/zizmor.yml"
+            printf '%s\n' \
+              'rules:' \
+              '  unpinned-uses:' \
+              '    config:' \
+              '      policies:' \
+              '        "share-local-media/*": ref-pin' > "$ZIZMOR_CONFIG"
+          fi
+
+          # With --no-exit-codes, findings exit 0, so any other status means zizmor itself failed.
+          report="$RUNNER_TEMP/report.txt"
+          mode=()
+          "$zizmor" --no-exit-codes --color=never . > "$report"
+          status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+            # Online audits fail when a workflow uses an action from another private repo, which
+            # this job's token can't read.
+            echo "Online audits failed; retrying without them."
+            mode=(--no-online-audits)
+            "$zizmor" "${mode[@]}" --no-exit-codes --color=never . > "$report"
+            status=$?
+          fi
+          [ "$status" -eq 3 ] && give_up "It found no files it could read. Check the log for YAML errors."
+          [ "$status" -eq 0 ] || give_up "zizmor failed with status $status; see the log."
+
+          cat "$report"
+          {
+            echo "### zizmor (advisory)"
+            echo "Findings for every workflow in this repo. They don't block merging."
+            [ "${#mode[@]}" -eq 0 ] || echo "Online audits were skipped, because this repo uses an action from another private repo or GitHub's API failed."
+            echo '````text'
+            head -c 900000 "$report"
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # GitHub shows 10 annotations per step, so spend them on the files this PR changes.
+          mapfile -d '' changed < <(git diff -z --name-only --diff-filter=d HEAD^1 HEAD -- \
+            ':(glob).github/workflows/*.yml' ':(glob).github/workflows/*.yaml' \
+            ':(glob).github/dependabot.yml' ':(glob).github/dependabot.yaml' \
+            ':(glob)**/action.yml' ':(glob)**/action.yaml')
+          if [ "${#changed[@]}" -gt 0 ]; then
+            "$zizmor" "${mode[@]}" --no-exit-codes --quiet --format=github -- "${changed[@]}"
+          fi
+          exit 0
